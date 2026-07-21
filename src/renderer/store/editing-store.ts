@@ -41,6 +41,8 @@ interface EditingState {
   audioDuration: number | null;
   /** Pre-generated TTS audio path */
   audioPath: string | null;
+  /** TTS 音频版本号：每次 split-tts 成功自增，用于强制前端丢弃旧音频缓存（同路径覆盖场景） */
+  audioVersion: number;
   /** Speech speed (0.5 - 2.0) */
   speechSpeed: number;
   /** Subtitle style */
@@ -119,6 +121,7 @@ interface EditingState {
   setOutputPath: (p: string | null) => void;
   setAudioDuration: (d: number | null) => void;
   setAudioPath: (p: string | null) => void;
+  bumpAudioVersion: () => void;
   setSpeechSpeed: (v: number) => void;
   setSubtitleFont: (f: string) => void;
   setSubtitleColor: (c: string) => void;
@@ -180,6 +183,7 @@ const initialState = {
   outputPath: null as string | null,
   audioDuration: null as number | null,
   audioPath: null as string | null,
+  audioVersion: 0,
   /** Speech speed multiplier (0.5-2.0) */
   speechSpeed: 1.0,
   subtitleFont: 'Microsoft YaHei',
@@ -305,6 +309,7 @@ export const useEditingStore = create<EditingState>()(
   setOutputPath: (outputPath) => set({ outputPath }),
   setAudioDuration: (audioDuration) => set({ audioDuration }),
   setAudioPath: (audioPath) => set({ audioPath }),
+  bumpAudioVersion: () => set((s) => ({ audioVersion: s.audioVersion + 1 })),
   setSpeechSpeed: (speechSpeed) => set({ speechSpeed }),
   setSubtitleFont: (subtitleFont) => set({ subtitleFont }),
   setSubtitleColor: (subtitleColor) => set({ subtitleColor }),
@@ -450,5 +455,19 @@ export function computeOutputDims(
 ): { width: number; height: number } {
   const w = RESOLUTION_WIDTH[resolution];
   const h = Math.round(w * ASPECT_HW_RATIO[aspect]);
+  return { width: w, height: h };
+}
+
+/**
+ * 步骤3预览用像素尺寸：固定宽 480（高度按画幅推算并取偶，libx264 要求偶数）。
+ * 预览只在 320px 框里播放，按导出全尺寸（1080/1440 宽）渲染纯属浪费——
+ * 实测渲染耗时可降 4-6 倍。字幕/封面均为百分比定位，与分辨率无关，不影响 WYSIWYG。
+ * 注意：assemble 缓存 key 含宽高，预加热与实际请求必须使用同一函数。
+ */
+export function computePreviewDims(
+  aspect: '9:16' | '3:4',
+): { width: number; height: number } {
+  const w = 480;
+  const h = Math.round((w * ASPECT_HW_RATIO[aspect]) / 2) * 2;
   return { width: w, height: h };
 }

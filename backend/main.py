@@ -34,7 +34,11 @@ from config import (
     APP_VERSION,
     APP_DESCRIPTION,
     DEV_PORT_FILE,
+    TEMP_DIR,
+    ANALYSIS_TEMP_DIR,
 )
+import os
+from pathlib import Path
 
 
 def find_available_port(start: int, end: int) -> int:
@@ -135,6 +139,7 @@ from routes.ai_editing import router as ai_editing_router
 from routes.projects import router as projects_router
 from routes.music import router as music_router
 from routes.preview import router as preview_router
+from routes.batch import router as batch_router
 
 app.include_router(materials_router)
 app.include_router(analysis_router)
@@ -144,12 +149,79 @@ app.include_router(ai_editing_router)
 app.include_router(projects_router)
 app.include_router(music_router)
 app.include_router(preview_router)
+app.include_router(batch_router)
+
+
+# ─── 缓存清理（启动时） ─────────────────────────────────────
+
+def _janitor() -> None:
+    """启动时清理可再生缓存，防止磁盘无限膨胀。
+
+    只清"纯缓存"（删了会自动重建）：预览拼合片、TTS 音频、分析中间帧。
+    绝不动 uploads/（项目历史引用着原始上传文件，删了历史会炸）。
+
+    规则（均可环境变量覆盖）：
+    - 超龄删除：文件修改时间早于 MASHUP_CACHE_MAX_AGE_DAYS（默认 7 天）
+    - 限量删除：previews 总量超 MASHUP_PREVIEW_MAX_MB（默认 2048MB）时从最旧删起
+    """
+    import time
+
+    max_age_sec = float(os.environ.get("MASHUP_CACHE_MAX_AGE_DAYS", "7")) * 86400
+    preview_max_bytes = int(os.environ.get("MASHUP_PREVIEW_MAX_MB", "2048")) * 1024 * 1024
+    now = time.time()
+    freed = 0
+
+    def _sweep_aged(d: Path) -> None:
+        nonlocal freed
+        if not d.is_dir():
+            return
+        for f in d.rglob("*"):
+            if not f.is_file():
+                continue
+            try:
+                if now - f.stat().st_mtime > max_age_sec:
+                    freed += f.stat().st_size
+                    f.unlink()
+            except OSError:
+                pass
+
+    def _cap_dir(d: Path, cap: int) -> None:
+        nonlocal freed
+        if not d.is_dir():
+            return
+        files = [f for f in d.rglob("*") if f.is_file()]
+        try:
+            files.sort(key=lambda f: f.stat().st_mtime)  # 最旧在前
+        except OSError:
+            return
+        total = sum(f.stat().st_size for f in files if f.exists())
+        for f in files:
+            if total <= cap:
+                break
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                total -= sz
+                freed += sz
+            except OSError:
+                pass
+
+    for d in (TEMP_DIR / "tts", TEMP_DIR / "previews", Path(ANALYSIS_TEMP_DIR)):
+        _sweep_aged(d)
+    _cap_dir(TEMP_DIR / "previews", preview_max_bytes)
+
+    if freed:
+        print(f"[Janitor] 缓存清理完成，释放 {freed / 1024 / 1024:.1f} MB", file=sys.stderr)
 
 
 # ─── 启动入口 ───────────────────────────────────────────────
 
 if __name__ == "__main__":
     import uvicorn
+
+    # 后台线程跑缓存清理，不拖慢启动
+    import threading
+    threading.Thread(target=_janitor, daemon=True).start()
 
     # 查找可用端口
     port = find_available_port(PORT_RANGE_START, PORT_RANGE_END)

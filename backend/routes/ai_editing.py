@@ -17,6 +17,7 @@ import tempfile
 import glob
 from datetime import datetime
 from pathlib import Path
+import asyncio
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response, FileResponse
@@ -71,21 +72,46 @@ def _err(code: int, msg: str):
     return {"code": code, "message": msg, "data": None}
 
 
-async def _analyze_single_video(video_path: str, api_key: str, model: str = "") -> tuple[list, list, list]:
+def _tts_cache_tag(voice: str, speed: float, provider: str = "") -> str:
+    """TTS 产物文件名标签：把音色/语速/服务商混入哈希。
+
+    修复：此前 seg_/concat_/tts_ 文件名只哈希文案，换语速/音色后同路径覆盖，
+    前端步骤3仍按旧路径持有旧音频 buffer，导致预览口播与字幕/画面错位（导出不受影响）。
+    """
+    return hashlib.md5(f"{voice}|{speed}|{provider}".encode()).hexdigest()[:6]
+
+
+async def _analyze_single_video(
+    video_path: str,
+    api_key: str,
+    model: str = "",
+    skip_nonkeyframes: bool = False,
+    lowres: int = 0,
+) -> tuple[list, list, list]:
     """检测场景 + 带缓存的 vision 描述（音频优先匹配的 P1 场景缓存）。
 
     对每一帧：先查 ``scene_cache``（key 含 video_path+mtime+frame_index+prompt），
     命中则跳过 vision 调用；未命中才调 ``analyze_frames_batch``（并发）并写回缓存。
 
+    Args:
+        skip_nonkeyframes / lowres: F10 批量提速标志，默认 False/0（单条精细工作流
+        走默认参数，行为不变）。批量路径由 concurrent_analyzer._default_analyze 注入。
+
     Returns:
         (scenes, descriptions, frame_paths)
     """
-    scenes = detect_scenes(video_path)
+    scenes = await asyncio.to_thread(
+        detect_scenes, video_path,
+        skip_nonkeyframes=skip_nonkeyframes, lowres=lowres,
+    )
     if not scenes:
         return [], [], []
 
     frame_dir = os.path.join(TEMP_DIR, "ai_frames", os.path.basename(video_path))
-    frame_paths = extract_scene_frames(video_path, scenes, frame_dir)
+    # F1：抽帧是同步 subprocess（ffmpeg），放线程里避免阻塞事件循环——
+    # 否则 _spawn=create_task 同循环时，多条素材的同步 ffmpeg 会拖死整条循环，
+    # 导致 /analyze 响应刷不出去 + /status//stop 全排队 → 30s IPC 超时。
+    frame_paths = await asyncio.to_thread(extract_scene_frames, video_path, scenes, frame_dir)
 
     try:
         mtime = os.path.getmtime(video_path)
@@ -647,7 +673,7 @@ async def full_pipeline(req: dict):
             if not txt:
                 seg_durations.append(0.5)
                 continue
-            seg_path = os.path.join(tts_dir, f"seg_{i:03d}_{hashlib.md5(txt.encode()).hexdigest()[:6]}.mp3")
+            seg_path = os.path.join(tts_dir, f"seg_{i:03d}_{hashlib.md5(txt.encode()).hexdigest()[:6]}_{_tts_cache_tag(voice, speed)}.mp3")
             await text_to_speech(txt, voice, seg_path, api_key, speed)
             dur = get_audio_duration(seg_path)
             seg_files.append(seg_path)
@@ -759,7 +785,7 @@ async def generate_tts_endpoint(req: dict):
     try:
         tts_dir = os.path.join(TEMP_DIR, "tts")
         os.makedirs(tts_dir, exist_ok=True)
-        audio_path = os.path.join(tts_dir, f"tts_{hashlib.md5(script.encode()).hexdigest()[:12]}.mp3")
+        audio_path = os.path.join(tts_dir, f"tts_{hashlib.md5((script + _tts_cache_tag(voice, speed, provider)).encode()).hexdigest()[:12]}.mp3")
         await text_to_speech(script, voice, audio_path, api_key, speed,
                              provider=provider, app_key=app_key, access_key=access_key)
         duration = get_audio_duration(audio_path)
@@ -788,6 +814,7 @@ async def split_tts_endpoint(req: dict):
     try:
         tts_dir = os.path.join(TEMP_DIR, "tts")
         os.makedirs(tts_dir, exist_ok=True)
+        tag = _tts_cache_tag(voice, speed, provider)
         seg_files = []
         seg_durations = []
         for i, seg in enumerate(segments):
@@ -795,7 +822,7 @@ async def split_tts_endpoint(req: dict):
             if not txt:
                 seg_durations.append(0.5)
                 continue
-            seg_path = os.path.join(tts_dir, f"seg_{i:03d}_{hashlib.md5(txt.encode()).hexdigest()[:6]}.mp3")
+            seg_path = os.path.join(tts_dir, f"seg_{i:03d}_{hashlib.md5(txt.encode()).hexdigest()[:6]}_{tag}.mp3")
             await text_to_speech(txt, voice, seg_path, api_key, speed,
                                  provider=provider, app_key=app_key, access_key=access_key)
             dur = get_audio_duration(seg_path)
@@ -807,7 +834,7 @@ async def split_tts_endpoint(req: dict):
 
         # Concatenate all segment audios
         concat_f = os.path.join(tts_dir, "concat_segs.txt")
-        output_name = f"concat_{hashlib.md5(str(segments).encode()).hexdigest()[:10]}"
+        output_name = f"concat_{hashlib.md5((str(segments) + tag).encode()).hexdigest()[:10]}"
         concat_audio = os.path.join(tts_dir, f"{output_name}.mp3")
         with open(concat_f, "w") as f:
             for sf in seg_files:

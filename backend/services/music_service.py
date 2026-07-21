@@ -108,3 +108,20 @@ def import_music(uploaded_path: str) -> dict | None:
     shutil.copy2(uploaded_path, str(dest))
     dur = _get_duration_sec(str(dest))
     return {"name": dest.name, "path": str(dest), "duration_sec": round(dur, 1)}
+
+
+def delete_music(name: str) -> bool:
+    """Remove a track from MUSIC_DIR by file name.
+
+    Uses resolve_music_path() to guard against path traversal. Returns True
+    if the file was removed, False if it did not exist or could not be removed.
+    """
+    target = resolve_music_path(name)
+    if target is None:
+        return False
+    try:
+        os.remove(target)
+        return True
+    except OSError:
+        logger.warning(f"delete_music failed for {target}")
+        return False

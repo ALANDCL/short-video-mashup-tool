@@ -39,7 +39,7 @@ import MovieIcon from '@mui/icons-material/Movie';
 import ErrorIcon from '@mui/icons-material/Error';
 import VolumeUpIcon from '@mui/icons-material/VolumeUp';
 import { useMaterialsStore } from '@/renderer/store/materials-store';
-import { useEditingStore, TimelineSegment, TtsProvider } from '@/renderer/store/editing-store';
+import { useEditingStore, TimelineSegment, TtsProvider, computePreviewDims } from '@/renderer/store/editing-store';
 import type { AnyMaterial } from '@/renderer/types/material';
 import api, { getBackendBaseUrl } from '@/renderer/api/backend-client';
 
@@ -107,6 +107,8 @@ const AiScriptEditor: React.FC = () => {
     audioDuration, setAudioDuration,
     audioPath, setAudioPath,
     speechSpeed, setSpeechSpeed,
+    bumpAudioVersion,
+    videoAspect,
     subtitleFont, subtitleFontPath, subtitleColor, subtitleSize,
     subtitleStrokeColor, subtitleStrokeWidth,
     subtitleOverrides,
@@ -234,7 +236,7 @@ const AiScriptEditor: React.FC = () => {
     } finally {
       setPreviewingVoice(null);
     }
-  }, [previewingVoice, ttsProvider, ttsApiKeys, setTtsKeyError]);
+  }, [previewingVoice, ttsProvider, ttsApiKeys, speechSpeed, setTtsKeyError]);
 
   const handleRun = useCallback(async (): Promise<void> => {
     if (!script.trim()) return;
@@ -397,6 +399,8 @@ const AiScriptEditor: React.FC = () => {
         audioPathVal = (ttsData.audio_path as string) || null;
         setAudioDuration((ttsData.total_duration as number) || 15);
         setAudioPath(audioPathVal);
+        // 口播音频已更新：自增版本号，强制步骤3丢弃旧语音缓存（后端同路径覆盖时前端无感知）
+        bumpAudioVersion();
         updateStep('tts', 'done', `口播总时长 ${(ttsData.total_duration as number || 0).toFixed(1)}s`);
       } else {
         const reason = (ttsResp.message as string) || '未知错误';
@@ -451,6 +455,12 @@ const AiScriptEditor: React.FC = () => {
 
       const matchedTimeline = ((matchResp.data as Record<string, unknown>)?.timeline || []) as TimelineSegment[];
       setTimeline(matchedTimeline);
+      // 步骤3预览预加热：后台提前触发 assemble（与 TimelineEditor 同一缓存 key），
+      // 用户进入步骤3时直接命中缓存秒开。失败无妨，步骤3挂载时会自行再触发。
+      void api.post('/api/preview/assemble', {
+        timeline: matchedTimeline.map((s) => ({ video_path: s.video_path, start_time: s.start_time, duration: s.duration })),
+        ...computePreviewDims(videoAspect), aspect: videoAspect,
+      }, { timeout: 180_000 }).catch(() => {});
       const dbg = (matchResp.data as Record<string, unknown>)?.debug as Record<string, unknown> | undefined;
       const usedMsg = dbg ? `（已使用 ${dbg.used_materials}/${dbg.total_materials} 个素材）` : '';
       updateStep('scene_matching', 'done', `已基于真实口播时长匹配 ${matchedTimeline.length} 个片段${usedMsg}`);
@@ -470,7 +480,7 @@ const AiScriptEditor: React.FC = () => {
       );
       setRunning(false);
     }
-  }, [script, voice, readyMaterials, ttsProvider, analysisApiKey, ttsApiKeys, setAnalysisKeyError, setTtsKeyError]);
+  }, [script, voice, readyMaterials, ttsProvider, analysisApiKey, ttsApiKeys, speechSpeed, bumpAudioVersion, videoAspect, setAnalysisKeyError, setTtsKeyError]);
 
   const handleCancel = useCallback((): void => {
     abortedRef.current = true;

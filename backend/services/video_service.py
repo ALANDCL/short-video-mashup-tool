@@ -11,11 +11,13 @@ import subprocess
 import tempfile
 import hashlib
 import shutil
+import threading
 from pathlib import Path
 from typing import Optional
 
 from config import (
     FFMPEG_EXECUTABLE,
+    FFPROBE_EXECUTABLE,
     TEMP_DIR,
     AI_SCENE_THRESHOLD,
     AI_MIN_SCENE_DURATION,
@@ -24,17 +26,42 @@ from config import (
 logger = logging.getLogger(__name__)
 
 
+# L1 (④ CPU 优化)：抽帧并发硬上限 = CPU 核数 - 2（至少 1）。
+# 分析 API 并发可高达 10（网络等待型），但本地 ffmpeg 抽帧是 CPU 密集——
+# 用全局信号量把「同时抽帧的 ffmpeg 进程数」封顶到 核数-2，给 UI 与系统留 2 核缓冲，
+# 避免 ② 把 API 并发调高后 10 个 ffmpeg 齐跑把 CPU 占满（与 ② 同根冲突的解法之一）。
+_FRAME_EXTRACT_SEM = threading.Semaphore(max(1, (os.cpu_count() or 2) - 2))
+
+
 def _ffmpeg() -> str:
     return FFMPEG_EXECUTABLE if os.path.exists(FFMPEG_EXECUTABLE) else "ffmpeg"
+
+
+def _ffprobe() -> str:
+    return FFPROBE_EXECUTABLE if os.path.exists(FFPROBE_EXECUTABLE) else "ffprobe"
 
 
 def detect_scenes(
     video_path: str,
     threshold: float | None = None,
     min_duration: float | None = None,
+    skip_nonkeyframes: bool = False,
+    lowres: int = 0,
 ) -> list[dict]:
     """
     Detect scene changes in a video using ffmpeg's scene detection filter.
+
+    Args:
+        video_path: 视频路径
+        threshold: 场景切换阈值（0-100），None 用 AI_SCENE_THRESHOLD
+        min_duration: 最短场景时长（秒），None 用 AI_MIN_SCENE_DURATION
+        skip_nonkeyframes: F10 批量提速——仅解码关键帧(I 帧)做场景检测，
+            约 5-10x 提速；场景粒度变粗但更对齐编码帧。默认 False（单条精细工作流）。
+        lowres: F10 批量提速——H.264 降分辨率解码（1/2→1, 1/4→2, 1/8→3）。
+            仅 codec_name=="h264" 时生效（HEVC 解码器不支持 lowres）。默认 0（不降分辨率）。
+
+    注意：单条精细工作流调用时走默认参数（skip_nonkeyframes=False, lowres=0），
+    行为与改动前完全一致；批量提速标志仅由 concurrent_analyzer._default_analyze 注入。
 
     Returns list of scenes: [{start, end, duration}, ...]
     """
@@ -46,32 +73,84 @@ def detect_scenes(
     if min_duration is None:
         min_duration = AI_MIN_SCENE_DURATION
 
-    # Get video duration using ffmpeg (not ffprobe, for reliability)
-    dur_cmd = [
-        _ffmpeg(), "-i", video_path, "-f", "null", "-"
-    ]
-    dur_result = subprocess.run(dur_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-    if dur_result.returncode != 0:
-        raise RuntimeError(
-            f"Failed to probe video duration: {video_path}\n"
-            f"stderr: {dur_result.stderr[:300]}"
-        )
-    duration_line = dur_result.stderr
+    # 1) 优先用 ffprobe 快速取时长（不解码视频流），对大文件/高码率/慢盘更稳。
+    #    ffprobe 失败再回退到 ffmpeg 全解码，保证兼容性。
     total_duration = 0.0
-    for line in duration_line.split("\n"):
-        if "Duration:" in line:
-            # Format: Duration: 00:00:05.23, start: ...
-            time_str = line.split("Duration:")[1].split(",")[0].strip()
-            parts = time_str.split(":")
-            total_duration = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-            break
+    ffprobe_ok = os.path.exists(FFPROBE_EXECUTABLE)
+    if ffprobe_ok:
+        dur_cmd = [
+            _ffprobe(),
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            video_path,
+        ]
+        try:
+            dur_result = subprocess.run(
+                dur_cmd, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=120,
+            )
+            if dur_result.returncode == 0 and dur_result.stdout.strip():
+                total_duration = float(dur_result.stdout.strip().splitlines()[0].strip())
+        except (ValueError, subprocess.TimeoutExpired, OSError) as e:
+            logger.warning(f"ffprobe duration failed for {video_path}: {e}; falling back to ffmpeg")
+            total_duration = 0.0
+
+    # 2) ffprobe 不可用或没拿到时长，回退 ffmpeg 全解码（可靠性兜底）。
+    if total_duration <= 0:
+        dur_cmd = [
+            _ffmpeg(), "-i", video_path, "-f", "null", "-"
+        ]
+        dur_result = subprocess.run(
+            dur_cmd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120,
+        )
+        if dur_result.returncode != 0:
+            raise RuntimeError(
+                f"Failed to probe video duration: {video_path}\n"
+                f"stderr: {dur_result.stderr[:300]}"
+            )
+        duration_line = dur_result.stderr
+        for line in duration_line.split("\n"):
+            if "Duration:" in line:
+                # Format: Duration: 00:00:05.23, start: ...
+                time_str = line.split("Duration:")[1].split(",")[0].strip()
+                parts = time_str.split(":")
+                total_duration = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                break
 
     if total_duration <= 0:
         raise RuntimeError(f"Could not determine video duration: {video_path}")
 
-    # Use ffmpeg scene detection
-    cmd = [
-        _ffmpeg(), "-i", video_path,
+    # 探测视频编码（用于决定是否启用 -lowres 降分辨率解码；仅 H.264 支持 lowres）。
+    # 廉价元数据读取（仅读容器头部），失败不影响主流程（codec_name 留空 → 不启用 lowres）。
+    codec_name = ""
+    if os.path.exists(FFPROBE_EXECUTABLE):
+        try:
+            codec_result = subprocess.run(
+                [_ffprobe(), "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_name",
+                 "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=30,
+            )
+            if codec_result.returncode == 0 and codec_result.stdout.strip():
+                codec_name = codec_result.stdout.strip().splitlines()[0].strip()
+        except (subprocess.TimeoutExpired, OSError):
+            codec_name = ""
+
+    # F10 批量场景检测提速（单条走默认参数，此处不生效）：
+    # - skip_nonkeyframes=True → 仅解码关键帧（-skip_frame nokey），约 5-10x 提速，
+    #   场景边界变粗但更对齐编码帧，切割更干净。
+    # - lowres>0 且仅 H.264 → 降分辨率解码（解码器级，远快于缩放滤镜），约 2-4x。
+    # 两个标志都是「输入选项」，必须放在 -i 之前。
+    cmd: list[str] = [_ffmpeg()]
+    if skip_nonkeyframes:
+        cmd += ["-skip_frame", "nokey"]
+    if lowres and codec_name == "h264":
+        cmd += ["-lowres", str(lowres)]
+    cmd += [
+        "-i", video_path,
         "-vf", f"select='gt(scene,{threshold/100})',metadata=print:file=-",
         "-f", "null", "-"
     ]
@@ -82,9 +161,13 @@ def detect_scenes(
             f"stderr: {result.stderr[:300]}"
         )
 
-    # Parse scene change timestamps from stderr
+    # Parse scene change timestamps.
+    # 注意：bundled ffmpeg 的 `metadata=print:file=-` 输出到 **stdout**（非 stderr），
+    # 旧代码只扫 result.stderr 导致场景时间戳永远解析不到（整段视频被当成 1 个场景）。
+    # 改为同时扫描 stdout + stderr，兼容两种 ffmpeg 构建行为（正确性修复，单条/批量同受益）。
+    scene_text = result.stdout + "\n" + result.stderr
     scene_times = [0.0]
-    for line in result.stderr.split("\n"):
+    for line in scene_text.split("\n"):
         if "pts_time:" in line:
             try:
                 t = float(line.split("pts_time:")[1].strip().split()[0])
@@ -126,10 +209,15 @@ def extract_frame(video_path: str, time_sec: float, output_path: str) -> str:
         "-i", video_path,
         "-vframes", "1",
         "-q:v", "3",
+        "-threads", "1",  # L1 (④)：单 ffmpeg 抽帧只占一核，避免占满多核
         "-y",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    _FRAME_EXTRACT_SEM.acquire()
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    finally:
+        _FRAME_EXTRACT_SEM.release()
     if result.returncode != 0:
         raise RuntimeError(f"Frame extraction failed: {result.stderr[:200]}")
     return output_path

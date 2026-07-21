@@ -17,6 +17,25 @@ import subprocess
 from pathlib import Path
 
 
+# ─── Windows 子进程窗口抑制 ─────────────────────────────────
+# 所有 ffmpeg/ffprobe 等后端子进程调用都不应弹出 cmd 控制台窗口。
+# 在 subprocess.Popen 层统一注入 CREATE_NO_WINDOW，避免前端批量界面
+# 同时加载大量缩略图时触发「疯狂弹窗」问题。
+if sys.platform == "win32":
+    _orig_popen_init = subprocess.Popen.__init__
+
+    def _popen_init_no_window(self, *args, **kwargs):
+        creationflags = kwargs.pop("creationflags", 0)
+        creationflags |= subprocess.CREATE_NO_WINDOW
+        # L1 (④ CPU 优化)：后台 ffmpeg/ffprobe 子进程一律低优先级，
+        # 渲染进程（NORMAL）在 OS 调度器里天然优先 → 即便 CPU 读数 100%，UI 依然跟手。
+        creationflags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        kwargs["creationflags"] = creationflags
+        return _orig_popen_init(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = _popen_init_no_window
+
+
 # ─── 应用元信息 ────────────────────────────────────────────
 
 APP_TITLE: str = "短视频智能混剪工具 - Backend"

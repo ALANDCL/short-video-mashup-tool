@@ -8,7 +8,7 @@ import {
 } from '@mui/material';
 import { useTheme } from '@mui/material';
 import MovieIcon from '@mui/icons-material/Movie';
-import { useEditingStore, computeOutputDims } from '@/renderer/store/editing-store';
+import { useEditingStore, computeOutputDims, computePreviewDims } from '@/renderer/store/editing-store';
 import type { TimelineSegment } from '@/renderer/store/editing-store';
 import { getBackendBaseUrl } from '@/renderer/api/backend-client';
 import { useBackendUrl } from '@/renderer/api/use-backend-url';
@@ -234,6 +234,8 @@ const MusicPreviewPanel: React.FC<MusicPreviewPanelProps> = ({
   const resolution = computeOutputDims(videoAspect, videoResolution);
   const sov = useEditingStore(s => s.subtitleOverrides);
   const setSov = useEditingStore(s => s.setSubtitleOverrides);
+  // TTS 版本号：split-tts 每次成功自增——后端同路径覆盖音频时强制重新拉取语音 buffer
+  const audioVersion = useEditingStore(s => s.audioVersion);
   type MusicTrack = { name: string; path: string; duration_sec: number };
   const [musicList, setMusicList] = useState<MusicTrack[]>([]);
   const selectedTrack = musicList.find((m) => m.name === bgmName);
@@ -286,7 +288,7 @@ const MusicPreviewPanel: React.FC<MusicPreviewPanelProps> = ({
     const h = setTimeout(() => {
       fetch(`${bu}/api/preview/assemble`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ timeline: tl.map(s => ({ video_path: s.video_path, start_time: s.start_time, duration: s.duration })), ...computeOutputDims(videoAspect, videoResolution), aspect: videoAspect }),
+        body: JSON.stringify({ timeline: tl.map(s => ({ video_path: s.video_path, start_time: s.start_time, duration: s.duration })), ...computePreviewDims(videoAspect), aspect: videoAspect }),
       }).then(r => r.json()).then(d => { if (d?.data?.path) setPvUrlLocal(`${bu}/api/ai-editing/video?path=${encodeURIComponent(d.data.path)}&t=${Date.now()}`); }).catch(() => {}).finally(() => setPvLoading(false));
     }, FCP_TIMELINE_CONFIG.previewAssembleDebounceMs);
     return () => clearTimeout(h);
@@ -300,7 +302,7 @@ const MusicPreviewPanel: React.FC<MusicPreviewPanelProps> = ({
     (async () => {
       if (audioPath) {
         try {
-          const r = await fetch(`${bu}/api/ai-editing/audio?path=${encodeURIComponent(audioPath)}`);
+          const r = await fetch(`${bu}/api/ai-editing/audio?path=${encodeURIComponent(audioPath)}&_v=${audioVersion}`);
           const buf = await ctx.decodeAudioData(await r.arrayBuffer());
           voiceBufRef.current = buf;
           if (!cancelled) setVoicePeaks({ peaks: computeWaveformPeaks(buf, FCP_TIMELINE_CONFIG.waveformBuckets), dur: buf.duration });
@@ -316,7 +318,7 @@ const MusicPreviewPanel: React.FC<MusicPreviewPanelProps> = ({
       }
     })();
     return () => { cancelled = true; ctx.close(); };
-  }, [bu, audioPath, bgmName]);
+  }, [bu, audioPath, bgmName, audioVersion]);
 
   const stopAll = useCallback(() => {
     [voiceSrcRef, musicSrcRef, bgmPreviewSrcRef].forEach(r => { try { r.current?.stop(); } catch {} r.current = null; });

@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from services.music_service import list_music, import_music, resolve_music_path
+from services.music_service import list_music, import_music, resolve_music_path, delete_music
 from config import MUSIC_DIR
 
 logger = logging.getLogger(__name__)
@@ -56,3 +56,15 @@ async def api_stream_music(name: str = Query(..., description="File name in musi
     if path is None:
         raise HTTPException(404, "Music file not found")
     return FileResponse(path, media_type="audio/mpeg")
+
+
+@router.delete("/{name}")
+async def api_delete_music(name: str):
+    """Delete a track from the music library by its file name.
+
+    ``name`` is URL-encoded by the client; resolve_music_path() strips any
+    directory prefix to prevent traversal.
+    """
+    if not delete_music(name):
+        raise HTTPException(404, "Music file not found")
+    return {"code": 0, "data": {"name": name}, "message": "ok"}

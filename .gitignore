@@ -35,3 +35,10 @@ out.json
 nul
 Thumbs.db
 .DS_Store
+
+# ─── 运行时缓存（随分析生成，勿入库）───
+backend/data/analysis_cache/
+backend/data/batches/
+
+# ─── 工具/代理工作记忆（非项目源码）───
+.workbuddy/
